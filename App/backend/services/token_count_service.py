@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from io import BytesIO
 from typing import Any, Literal
@@ -18,6 +19,7 @@ from ..providers.shared.parsing.multimodal import (
     _load_text_part,
     build_claude_content,
     build_gemini_binary_parts,
+    build_multimodal_request,
     get_canonical_content_parts,
 )
 from ..providers.shared.parsing.tool_call_arguments import parse_tool_call_arguments
@@ -492,6 +494,15 @@ def _resolve_system_prompt(system_prompt: str, conversation: list[dict[str, Any]
     return "\n\n".join(chunks)
 
 
+async def _build_multimodal_count_messages(
+    messages: list[dict[str, Any]], build: Callable[[dict[str, Any]], Any | None]
+) -> list[Any]:
+    def build_messages(messages: list[dict[str, Any]]) -> list[Any]:
+        return [content for message in messages if (content := build(message)) is not None]
+
+    return await build_multimodal_request(build_messages, messages, skip_image_roles=("system", "tool_results"))
+
+
 def _build_claude_message(message: dict[str, Any]) -> dict[str, Any] | None:
     role = str(message.get("role") or "user")
     if role == "system":
@@ -544,12 +555,12 @@ async def count_claude_message_tokens(
     base_url_raw = provider_config.get("base_url") if allow_custom_base_url else None
     base_url = str(base_url_raw).strip() if isinstance(base_url_raw, str) and base_url_raw.strip() else None
 
-    claude_message = _build_claude_message(message)
-    if claude_message is None:
+    claude_messages = await _build_multimodal_count_messages([message], _build_claude_message)
+    if not claude_messages:
         return 0
 
     return await count_tokens_claude_messages(
-        [claude_message],
+        claude_messages,
         model=model,
         api_key=api_key,
         base_url=base_url,
@@ -572,11 +583,7 @@ async def count_claude_conversation_tokens(
     base_url_raw = provider_config.get("base_url") if allow_custom_base_url else None
     base_url = str(base_url_raw).strip() if isinstance(base_url_raw, str) and base_url_raw.strip() else None
 
-    claude_messages = [
-        built
-        for message in conversation
-        if (built := _build_claude_message(message)) is not None
-    ]
+    claude_messages = await _build_multimodal_count_messages(conversation, _build_claude_message)
     if not claude_messages and not (system_prompt or "").strip():
         return 0
 
@@ -657,12 +664,12 @@ async def count_gemini_message_tokens(
 ) -> int:
     credentials = _gemini_count_credentials(db, user_id, provider, allow_custom_base_url)
 
-    content = _build_gemini_content(message)
-    if content is None:
+    contents = await _build_multimodal_count_messages([message], _build_gemini_content)
+    if not contents:
         return 0
 
     return await count_tokens_gemini_contents(
-        [content],
+        contents,
         model=model,
         **credentials,
     )
@@ -680,11 +687,7 @@ async def count_gemini_conversation_tokens(
 ) -> int:
     credentials = _gemini_count_credentials(db, user_id, provider, allow_custom_base_url)
 
-    contents = [
-        built
-        for message in conversation
-        if (built := _build_gemini_content(message)) is not None
-    ]
+    contents = await _build_multimodal_count_messages(conversation, _build_gemini_content)
     config = _gemini_count_config(system_prompt, conversation)
     if not contents and config is None:
         return 0

@@ -32,7 +32,11 @@ from ..shared.transport.client_timeouts import get_llm_stream_timeout
 from ..shared.contracts import DeltaPayload, MetaPayload, ProviderErrorPayload, ProviderEvent
 from ..shared.errors import provider_error_fields
 from ..shared.parsing.final_mappers import map_openai_response_to_snapshot
-from ..shared.parsing.multimodal import build_openai_responses_content, get_canonical_content_parts
+from ..shared.parsing.multimodal import (
+    build_multimodal_request,
+    build_openai_responses_content,
+    get_canonical_content_parts,
+)
 from ..shared.parsing.native_tool_calls_parser import NativeToolCallsStreamParser
 
 # Text/chat model patterns: gpt-* or o{number}*
@@ -514,7 +518,7 @@ class OpenAIResponsesProvider(BaseProvider):
 
         # Convert messages to Responses API format
         try:
-            input_items = self._convert_messages(messages)
+            input_items = await build_multimodal_request(self._convert_messages, messages, skip_image_roles=("assistant",))
         except OpenAIOutputItemsError as exc:
             yield self._error_event(str(exc))
             return

@@ -12,7 +12,7 @@ from ..shared.contracts import (
     ProviderErrorPayload,
     ProviderEvent,
 )
-from ..shared.parsing.multimodal import get_canonical_content_parts
+from ..shared.parsing.multimodal import build_multimodal_request, get_canonical_content_parts, read_model_image
 from ..shared.parsing.native_tool_calls_parser import NativeToolCallsStreamParser
 from ..shared.parsing.thinking_parser import ThinkingStreamParser, has_unclosed_thinking_tag
 from ..shared.parsing.tool_call_arguments import parse_tool_call_arguments
@@ -108,7 +108,7 @@ def _image_data_from_parts(parts: list[dict[str, Any]]) -> list[str]:
         storage_key = str(part.get("storage_key") or "").strip()
         if not mime_type or not storage_key:
             continue
-        data = storage_service.read_asset_file(storage_key)
+        data = read_model_image(storage_key, storage_service.read_asset_file)
         if mime_type.lower() == "image/avif":
             data = storage_service.to_png_bytes(data)
         images.append(b64encode(data).decode("ascii"))
@@ -493,7 +493,8 @@ class OllamaCloudProvider(BaseProvider):
             yield self._error_event("Invalid provider configuration")
             return
 
-        request_body = self._prepare_request_body(
+        request_body = await build_multimodal_request(
+            self._prepare_request_body,
             messages,
             model,
             temperature,
@@ -502,6 +503,7 @@ class OllamaCloudProvider(BaseProvider):
             thinking_config,
             thinking_mode,
             provider_settings,
+            image_reader=storage_service.read_asset_file,
         )
         yield ProviderEvent(kind="meta", raw_request=request_body)
 

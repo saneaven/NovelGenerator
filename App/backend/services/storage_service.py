@@ -11,9 +11,12 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import format_datetime
 from pathlib import Path
+from threading import Lock
 from typing import Any, Iterator
 
 from PIL import Image, ImageOps
+
+from .model_image_cache import model_image_cache
 
 # Optional: registers AVIF support with Pillow when installed
 try:
@@ -346,6 +349,7 @@ class S3StorageBackend(StorageBackendBase):
 
     def __init__(self) -> None:
         self._client: Any | None = None
+        self._client_lock = Lock()
 
     @property
     def bucket_name(self) -> str:
@@ -356,12 +360,15 @@ class S3StorageBackend(StorageBackendBase):
         return self._require_env("S3_REGION")
 
     def _get_client(self) -> Any:
-        if self._client is None:
-            try:
-                import boto3
-            except ImportError as exc:  # pragma: no cover
-                raise RuntimeError("boto3 is required for S3 asset storage") from exc
-            self._client = boto3.client("s3", region_name=self.region)
+        if self._client is not None:
+            return self._client
+        with self._client_lock:
+            if self._client is None:
+                try:
+                    import boto3
+                except ImportError as exc:  # pragma: no cover
+                    raise RuntimeError("boto3 is required for S3 asset storage") from exc
+                self._client = boto3.client("s3", region_name=self.region)
         return self._client
 
     def _wrap_storage_error(self, exc: Exception, *, storage_key: str) -> Exception:
@@ -529,6 +536,7 @@ class StorageService:
 
     def delete_asset_files(self, storage_key: str) -> None:
         self._backend.delete_asset_files(storage_key)
+        model_image_cache.discard(storage_key)
 
     def file_exists(self, storage_key: str) -> bool:
         return self._backend.file_exists(storage_key)

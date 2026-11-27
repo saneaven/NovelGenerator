@@ -1,10 +1,70 @@
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable, Iterable
+from concurrent.futures import Future
+from contextvars import ContextVar
+from functools import partial
 from html import escape
-from typing import Any
+from typing import Any, TypeVar
 
 from ....models.db_models import RunMessageAttachmentModel
 from ....services.chat_attachment_service import chat_attachment_service
+from ....services.model_image_cache import model_image_cache
+
+
+_Result = TypeVar("_Result")
+_prefetched_images: ContextVar[dict[str, Future[bytes]] | None] = ContextVar("prefetched_images", default=None)
+
+
+async def build_multimodal_request(
+    build: Callable[..., _Result],
+    messages: list[dict[str, Any]],
+    *args: Any,
+    skip_image_roles: tuple[str, ...] = (),
+    image_reader: Callable[[str], bytes] | None = None,
+) -> _Result:
+    readers: dict[str, Callable[[], bytes]] = {}
+    for message in messages:
+        if message.get("role", "user") in skip_image_roles:
+            continue
+        for part in _message_parts_for_loading(message):
+            if not isinstance(part, dict) or part.get("type") != "image":
+                continue
+            key = str(part.get("storage_key") or "").strip()
+            if key and key not in readers and str(part.get("mime_type") or "").strip():
+                read = image_reader if image_reader is not None else partial(_read_binary_part, part)
+                readers[key] = partial(read, key)
+
+    downloads = model_image_cache.prefetch(readers) if readers else {}
+    pending = {future for future in downloads.values() if not future.done()}
+    if pending:
+        # One canceled chat must not cancel a download another chat may be using.
+        # Let formatters raise read errors only for the parts they actually use.
+        await asyncio.gather(
+            *(asyncio.shield(asyncio.wrap_future(future)) for future in pending),
+            return_exceptions=True,
+        )
+
+    def build_in_thread() -> _Result:
+        # A scoped lookup keeps bytes and futures out of canonical messages.
+        token = _prefetched_images.set(downloads)
+        try:
+            return build(messages, *args)
+        finally:
+            _prefetched_images.reset(token)
+
+    return await asyncio.to_thread(build_in_thread)
+
+
+def _message_parts_for_loading(message: dict[str, Any]) -> Iterable[dict[str, Any]]:
+    if message.get("role") != "tool_results":
+        yield from get_canonical_content_parts(message)
+        return
+
+    for result in message.get("tool_results") or []:
+        if isinstance(result, dict):
+            yield from result.get("image_parts") or []
 
 
 def get_canonical_content_parts(message: dict[str, Any]) -> list[dict[str, Any]]:
@@ -46,13 +106,25 @@ def _load_binary_part(part: dict[str, Any]) -> tuple[str, str, bytes]:
     storage_key = str(part.get("storage_key") or "").strip()
     if not mime_type or not storage_key:
         raise ValueError("Attachment content part is missing mime_type or storage_key")
+    if part.get("type") == "image":
+        data = read_model_image(storage_key, partial(_read_binary_part, part))
+    else:
+        data = _read_binary_part(part, storage_key)
+    return mime_type, filename, data
+
+
+def read_model_image(storage_key: str, read: Callable[[str], bytes]) -> bytes:
+    prefetched = _prefetched_images.get()
+    future = prefetched.get(storage_key) if prefetched is not None else None
+    return future.result() if future is not None else read(storage_key)
+
+
+def _read_binary_part(part: dict[str, Any], storage_key: str) -> bytes:
     if part.get("source") == "asset":
         from ....services.storage_service import storage_service
 
-        data = storage_service.read_asset_file(storage_key)
-    else:
-        data = chat_attachment_service.load_attachment_bytes(storage_key)
-    return mime_type, filename, data
+        return storage_service.read_asset_file(storage_key)
+    return chat_attachment_service.load_attachment_bytes(storage_key)
 
 
 def _load_text_part(part: dict[str, Any]) -> str:

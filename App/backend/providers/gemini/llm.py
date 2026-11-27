@@ -11,7 +11,7 @@ from ..shared.base import BaseProvider
 from ..shared.contracts import DeltaPayload, MetaPayload, ProviderErrorPayload, ProviderEvent
 from ..shared.errors import provider_error_fields
 from ..shared.parsing.final_mappers import _to_raw_dict
-from ..shared.parsing.multimodal import build_gemini_binary_parts, get_canonical_content_parts
+from ..shared.parsing.multimodal import build_gemini_binary_parts, build_multimodal_request, get_canonical_content_parts
 from ..shared.parsing.native_tool_calls_parser import NativeToolCallsStreamParser
 from ..shared.parsing.thinking_parser import ThinkingStreamParser, has_unclosed_thinking_tag
 from ..shared.transport.client_timeouts import get_llm_stream_timeout
@@ -340,6 +340,7 @@ class GeminiProvider(BaseProvider):
         Handles tool_calls in assistant messages by converting to Gemini function_call parts.
         """
         contents: List[types.Content] = []
+        content_offsets: list[int] = []
         system_instruction: Optional[types.Content] = None
         parser_messages: List[Dict[str, str]] = []
 
@@ -355,6 +356,7 @@ class GeminiProvider(BaseProvider):
                     system_instruction = types.Content(role="user", parts=[types.Part.from_text(text=text)])
                 continue
 
+            content_offsets.append(len(contents))
             if role == "tool_results":
                 tool_results = msg.get("tool_results", [])
                 if tool_results:
@@ -468,6 +470,7 @@ class GeminiProvider(BaseProvider):
 
         return {
             "contents": contents,
+            "content_offsets": content_offsets,
             "system_instruction": system_instruction,
             "parser_messages": parser_messages,
         }
@@ -504,7 +507,7 @@ class GeminiProvider(BaseProvider):
             return
 
         client = self._ensure_client()
-        msg_payload = self._convert_messages(messages)
+        msg_payload = await build_multimodal_request(self._convert_messages, messages, skip_image_roles=("system",))
         contents: List[types.Content] = msg_payload["contents"]
         system_instruction = msg_payload.get("system_instruction")
         parser_messages = msg_payload.get("parser_messages") if isinstance(msg_payload, dict) else None
@@ -590,8 +593,10 @@ class GeminiProvider(BaseProvider):
 
         cached_prefix_count = 0
         if explicit_cache_enabled and selected_prefix_count > 0:
-            prefix_messages = [message for message in messages if message.get("role", "user") != "system"][:selected_prefix_count]
-            cached_prefix_count = len(self._convert_messages(prefix_messages)["contents"])
+            content_offsets = msg_payload["content_offsets"]
+            cached_prefix_count = (
+                content_offsets[selected_prefix_count] if selected_prefix_count < len(content_offsets) else len(contents)
+            )
         if 0 < cached_prefix_count < len(contents):
             if not selected_cache_handle:
                 ttl_seconds = gemini_ttl_seconds(str(getattr(cache_plan, "ttl_label", None) or cache_config.get("explicit_ttl_preset") or "1h"))

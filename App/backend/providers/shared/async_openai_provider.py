@@ -21,7 +21,7 @@ from ..shared.contracts import (
     merge_openai_choice_delta,
 )
 from ..shared.parsing.native_tool_calls_parser import NativeToolCallsStreamParser
-from ..shared.parsing.multimodal import build_openai_chat_content, get_canonical_content_parts
+from ..shared.parsing.multimodal import build_multimodal_request, build_openai_chat_content, get_canonical_content_parts
 from ..shared.parsing.thinking_parser import ThinkingStreamParser, has_unclosed_thinking_tag
 from ..shared.errors import provider_error_fields
 from ...utils.outbound_http import validate_outbound_base_url
@@ -557,7 +557,7 @@ class AsyncOpenAIProvider(BaseProvider):
         client = self._ensure_client()
 
         # Convert messages (handles tool_results -> role: "tool" conversion)
-        converted_messages = self._convert_messages(messages)
+        converted_messages = await build_multimodal_request(self._convert_messages, messages)
 
         request_kwargs = self._prepare_request_kwargs(
             converted_messages,

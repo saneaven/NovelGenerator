@@ -9,7 +9,7 @@ from ..shared.transport.client_timeouts import get_llm_stream_timeout
 from ..shared.contracts import DeltaPayload, MetaPayload, ProviderErrorPayload, ProviderEvent
 from ..shared.errors import provider_error_fields
 from ..shared.parsing.final_mappers import map_claude_message_to_snapshot
-from ..shared.parsing.multimodal import build_claude_content, get_canonical_content_parts
+from ..shared.parsing.multimodal import build_claude_content, build_multimodal_request, get_canonical_content_parts
 from ..shared.parsing.native_tool_calls_parser import NativeToolCallsStreamParser
 from ..shared.parsing.thinking_parser import ThinkingStreamParser, has_unclosed_thinking_tag
 from ...utils.outbound_http import merge_user_overrides, validate_outbound_base_url
@@ -376,7 +376,9 @@ class ClaudeProvider(BaseProvider):
             return
 
         client = self._ensure_client()
-        system_prompt, anthropic_messages = self._convert_messages(messages)
+        system_prompt, anthropic_messages = await build_multimodal_request(
+            self._convert_messages, messages, skip_image_roles=("system",)
+        )
         system_prompt, anthropic_messages = self._apply_explicit_cache_controls(
             system_prompt=system_prompt,
             anthropic_messages=anthropic_messages,
