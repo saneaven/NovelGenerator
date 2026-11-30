@@ -353,6 +353,7 @@ def test_execute_loop_forwards_emit_fn_through_resume_path(monkeypatch: pytest.M
 
     async def _assemble_resume(*_args: object, **kwargs: object) -> tuple[str, list[dict[str, object]], object, list[dict[str, object]]]:
         captured["assemble_emit_fn"] = kwargs.get("emit_fn")
+        captured["assemble_db_factory"] = kwargs.get("db_factory")
         return "system", [], {}, []
 
     async def _execute(_self: object, request: object, callbacks: object) -> None:
@@ -371,6 +372,7 @@ def test_execute_loop_forwards_emit_fn_through_resume_path(monkeypatch: pytest.M
 
     assert captured == {
         "assemble_emit_fn": stack.runtime.emit,
+        "assemble_db_factory": stack.execution_loop._db_factory,
         "request_emit_fn": stack.runtime.emit,
         "callbacks_emit_fn": stack.runtime.emit,
     }

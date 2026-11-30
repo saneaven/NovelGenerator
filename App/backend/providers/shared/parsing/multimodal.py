@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable, Iterable
 from concurrent.futures import Future
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from functools import partial
 from html import escape
 from typing import Any, TypeVar
@@ -14,7 +15,15 @@ from ....services.model_image_cache import model_image_cache
 
 
 _Result = TypeVar("_Result")
-_prefetched_images: ContextVar[dict[str, Future[bytes]] | None] = ContextVar("prefetched_images", default=None)
+
+
+@dataclass
+class _RequestImages:
+    downloads: dict[str, Future[bytes]]
+    encoded: dict[tuple[str, str, bool], str] = field(default_factory=dict)
+
+
+_request_images: ContextVar[_RequestImages | None] = ContextVar("request_images", default=None)
 
 
 async def build_multimodal_request(
@@ -47,12 +56,12 @@ async def build_multimodal_request(
         )
 
     def build_in_thread() -> _Result:
-        # A scoped lookup keeps bytes and futures out of canonical messages.
-        token = _prefetched_images.set(downloads)
+        # Canonical messages carry only references. Encodings live for this build.
+        token = _request_images.set(_RequestImages(downloads))
         try:
             return build(messages, *args)
         finally:
-            _prefetched_images.reset(token)
+            _request_images.reset(token)
 
     return await asyncio.to_thread(build_in_thread)
 
@@ -114,9 +123,28 @@ def _load_binary_part(part: dict[str, Any]) -> tuple[str, str, bytes]:
 
 
 def read_model_image(storage_key: str, read: Callable[[str], bytes]) -> bytes:
-    prefetched = _prefetched_images.get()
-    future = prefetched.get(storage_key) if prefetched is not None else None
+    images = _request_images.get()
+    future = images.downloads.get(storage_key) if images is not None else None
     return future.result() if future is not None else read(storage_key)
+
+
+def _encode_image_part(part: dict[str, Any], *, data_url: bool) -> tuple[str, str]:
+    storage_key = str(part.get("storage_key") or "").strip()
+    mime_type = str(part.get("mime_type") or "").strip()
+    images = _request_images.get()
+    # Only memoize bytes pinned by prefetch for this request.
+    cache = images.encoded if images is not None and storage_key in images.downloads else None
+    cache_key = (storage_key, mime_type, data_url)
+    if cache is not None and cache_key in cache:
+        return mime_type, cache[cache_key]
+
+    mime_type, _filename, data = _load_binary_part(part)
+    encoded = chat_attachment_service.to_data_url(mime_type, data)
+    if not data_url:
+        encoded = encoded.split(",", 1)[1]
+    if cache is not None:
+        cache[cache_key] = encoded
+    return mime_type, encoded
 
 
 def _read_binary_part(part: dict[str, Any], storage_key: str) -> bytes:
@@ -160,11 +188,11 @@ def build_openai_chat_content(parts: list[dict[str, Any]]) -> list[dict[str, Any
             )
             continue
         if part_type == "image":
-            mime_type, _filename, data = _load_binary_part(part)
+            _mime_type, url = _encode_image_part(part, data_url=True)
             out.append(
                 {
                     "type": "image_url",
-                    "image_url": {"url": chat_attachment_service.to_data_url(mime_type, data)},
+                    "image_url": {"url": url},
                 }
             )
             continue
@@ -206,8 +234,8 @@ def build_openai_responses_content(parts: list[dict[str, Any]], *, role: str) ->
         if role == "assistant":
             continue
         if part_type == "image":
-            mime_type, _filename, data = _load_binary_part(part)
-            out.append({"type": "input_image", "image_url": chat_attachment_service.to_data_url(mime_type, data)})
+            _mime_type, url = _encode_image_part(part, data_url=True)
+            out.append({"type": "input_image", "image_url": url})
             continue
         if part_type == "file":
             mime_type, filename, data = _load_binary_part(part)
@@ -243,14 +271,14 @@ def build_claude_content(parts: list[dict[str, Any]]) -> list[dict[str, Any]]:
             )
             continue
         if part_type == "image":
-            mime_type, _filename, data = _load_binary_part(part)
+            mime_type, encoded = _encode_image_part(part, data_url=False)
             out.append(
                 {
                     "type": "image",
                     "source": {
                         "type": "base64",
                         "media_type": mime_type,
-                        "data": chat_attachment_service.to_data_url(mime_type, data).split(",", 1)[1],
+                        "data": encoded,
                     },
                 }
             )

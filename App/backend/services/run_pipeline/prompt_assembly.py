@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
+from uuid import UUID
 
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.orm import Session
@@ -368,33 +369,70 @@ async def reassemble_create(
     )
 
 
+def _load_resume_prompt(
+    db_factory: Callable[[], Session],
+    *,
+    run_id: UUID,
+    thread_id: UUID,
+    user_id: UUID,
+    project_id: UUID,
+    language: str,
+) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]] | None:
+    with db_factory() as db:
+        captured_prompt_snapshot = (
+            db.query(Thread.captured_prompt_snapshot).filter(Thread.id == thread_id).scalar()
+        )
+        if not isinstance(captured_prompt_snapshot, dict):
+            return None
+
+        last_msg_role = (
+            db.query(RunMessageModel.role)
+            .filter(RunMessageModel.run_id == run_id)
+            .order_by(RunMessageModel.seq.desc())
+            .limit(1)
+            .scalar()
+        )
+        if last_msg_role == "user":
+            return None
+
+        archived_until_seq = memory_state.latest_archived_seq(
+            db,
+            user_id=user_id,
+            project_id=project_id,
+            thread_id=thread_id,
+        )
+        recent = McpMessageAssembler.build_thread_messages(
+            db,
+            thread_id=thread_id,
+            language=language,
+            include_run_ids=[run_id],
+            archived_until_seq_in_thread=archived_until_seq,
+        )
+
+    prompt_snapshot = extend_prompt_snapshot_with_resume_tail(captured_prompt_snapshot, tail_messages=recent)
+    return flatten_prompt_snapshot(prompt_snapshot)
+
+
 async def assemble_resume(
     db: Session,
     *,
+    db_factory: Callable[[], Session],
     run: RunModel,
     thread: Thread,
     input_payload: dict[str, Any],
     emit_fn: EmitFn | None = None,
 ) -> tuple[str, list[dict[str, Any]], ScenarioBundle, list[dict[str, Any]]]:
-    _load_captured_prompt_snapshot(db, thread)
-    captured_prompt_snapshot = thread.captured_prompt_snapshot
-    if not isinstance(captured_prompt_snapshot, dict):
-        return await assemble_create(
-            db,
-            run=run,
-            thread=thread,
-            create_ctx=CreateContext(input_text="", input_payload=input_payload),
-            emit_fn=emit_fn,
-        )
-
-    last_msg_role = (
-        db.query(RunMessageModel.role)
-        .filter(RunMessageModel.run_id == run.id)
-        .order_by(RunMessageModel.seq.desc())
-        .limit(1)
-        .scalar()
+    # A worker-owned session can finish safely even if the run is canceled.
+    prompt = await asyncio.to_thread(
+        _load_resume_prompt,
+        db_factory,
+        run_id=run.id,
+        thread_id=thread.id,
+        user_id=run.user_id,
+        project_id=run.project_id,
+        language=run.language,
     )
-    if last_msg_role == "user":
+    if prompt is None:
         return await assemble_create(
             db,
             run=run,
@@ -410,28 +448,6 @@ async def assemble_resume(
         input_text="",
         input_payload=input_payload,
     )
-    bundle = _build_scenario_bundle(
-        run=run,
-        bundle_inputs=bundle_inputs,
-    )
-    prompt_snapshot = dict(captured_prompt_snapshot)
-    archived_until_seq = memory_state.latest_archived_seq(
-        db,
-        user_id=run.user_id,
-        project_id=run.project_id,
-        thread_id=thread.id,
-    )
-    recent = McpMessageAssembler.build_thread_messages(
-        db,
-        thread_id=thread.id,
-        language=run.language,
-        include_run_ids=[run.id],
-        archived_until_seq_in_thread=archived_until_seq,
-    )
-    prompt_snapshot = extend_prompt_snapshot_with_resume_tail(
-        prompt_snapshot,
-        tail_messages=recent,
-    )
-    system_prompt, conversation, cache_boundaries = flatten_prompt_snapshot(prompt_snapshot)
-
+    bundle = _build_scenario_bundle(run=run, bundle_inputs=bundle_inputs)
+    system_prompt, conversation, cache_boundaries = prompt
     return system_prompt, conversation, bundle, cache_boundaries

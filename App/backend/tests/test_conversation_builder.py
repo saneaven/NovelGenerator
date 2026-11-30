@@ -6,6 +6,7 @@ import types
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
 from sqlalchemy.orm import declarative_base
 
 
@@ -56,8 +57,15 @@ class _FakeQuery:
 class _FakeDb:
     def __init__(self, rows_by_model: dict[object, list[object]]) -> None:
         self._rows_by_model = rows_by_model
+        self.asset_queries = 0
 
-    def query(self, model: object) -> _FakeQuery:
+    def query(self, model: object, *columns: object) -> _FakeQuery:
+        if model is Asset.id:
+            assert columns == (Asset.mime_type, Asset.file_path, Asset.name)
+            self.asset_queries += 1
+            return _FakeQuery(self._rows_by_model.get(Asset, []))
+        if model is Asset:
+            raise AssertionError("Expected a single query for the image metadata columns")
         return _FakeQuery(self._rows_by_model.get(model, []))
 
 
@@ -123,6 +131,7 @@ def test_build_from_runs_keeps_tool_call_only_assistant_and_attached_tool_result
     )
 
     conversation = build_from_runs(db, thread_id=thread_id, language="English")
+    assert db.asset_queries == 0
 
     assert [msg["role"] for msg in conversation] == ["assistant", "tool_results"]
     assert conversation[0]["content_parts"] == []
@@ -315,13 +324,7 @@ def test_build_from_runs_attaches_read_image_asset_parts() -> None:
         result={"success": True, "message": "image meta", "data": {"image_asset_ids": [str(asset_id)]}},
         reason=None,
     )
-    asset_row = SimpleNamespace(
-        id=asset_id,
-        project_id=uuid4(),
-        mime_type="image/png",
-        file_path="assets/pic.png",
-        name="pic",
-    )
+    asset_row = (asset_id, "image/png", "assets/pic.png", "pic")
 
     db = _FakeDb(
         {
@@ -333,6 +336,7 @@ def test_build_from_runs_attaches_read_image_asset_parts() -> None:
     )
 
     conversation = build_from_runs(db, thread_id=thread_id, language="English")
+    assert db.asset_queries == 1
 
     tool_results = conversation[1]["tool_results"][0]
     assert tool_results["image_parts"] == [
@@ -344,4 +348,51 @@ def test_build_from_runs_attaches_read_image_asset_parts() -> None:
             "filename": "pic",
             "asset_id": str(asset_id),
         }
+    ]
+
+
+@pytest.mark.parametrize("unique_image_count", [1, 10])
+def test_build_from_runs_batches_images_and_keeps_each_tool_result(unique_image_count: int) -> None:
+    thread_id = uuid4()
+    run_id = uuid4()
+    assistant_id = uuid4()
+    image_ids = [uuid4() for _ in range(unique_image_count)]
+    read_image_ids = image_ids * (10 // unique_image_count)
+    missing_id, non_image_id = uuid4(), uuid4()
+    assistant_row = SimpleNamespace(
+        id=assistant_id,
+        run_id=run_id,
+        role="assistant",
+        seq_in_thread=2,
+        data={"English": {"contentParts": []}},
+    )
+    tool_rows = [
+        SimpleNamespace(
+            id=uuid4(),
+            assistant_message_id=assistant_id,
+            status="applied",
+            llm_call_id=f"call_{index}",
+            tool_name="read_image",
+            arguments={},
+            result={
+                "message": "image meta",
+                "data": {"image_asset_ids": [str(asset_id), "invalid", str(missing_id), str(non_image_id)]},
+            },
+        )
+        for index, asset_id in enumerate(read_image_ids)
+    ]
+    db = _FakeDb({
+        RunMessageModel: [assistant_row],
+        RunToolCallModel: tool_rows,
+        Asset: [(asset_id, "image/png", f"assets/{asset_id}.png", "pic") for asset_id in reversed(image_ids)]
+        + [(non_image_id, "application/pdf", "assets/doc.pdf", "doc")],
+    })
+
+    conversation = build_from_runs(db, thread_id=thread_id, language="English")
+
+    assert db.asset_queries == 1
+    results = conversation[1]["tool_results"]
+    assert [result["tool_call_id"] for result in results] == [f"call_{index}" for index in range(10)]
+    assert [[part["asset_id"] for part in result["image_parts"]] for result in results] == [
+        [str(asset_id)] for asset_id in read_image_ids
     ]

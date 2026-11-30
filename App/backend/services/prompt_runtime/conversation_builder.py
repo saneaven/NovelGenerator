@@ -313,47 +313,56 @@ def _format_result_content(result: dict[str, Any], tool_name: str) -> str:
     return _to_xml_string(root)
 
 
-def _build_asset_image_part(db: Session, asset_id_raw: Any) -> dict[str, Any] | None:
-    asset_id_str = str(asset_id_raw or "").strip()
-    if not asset_id_str:
-        return None
-    try:
-        asset_id = UUID(asset_id_str)
-    except (ValueError, TypeError):
-        return None
-    asset = db.query(Asset).filter(Asset.id == asset_id).first()
-    if asset is None:
-        return None
-    mime_type = str(asset.mime_type or "").strip()
-    file_path = str(asset.file_path or "").strip()
-    if not file_path or not mime_type.startswith("image/"):
-        return None
-    return {
-        "type": "image",
-        "source": "asset",
-        "mime_type": mime_type,
-        "storage_key": file_path,
-        "filename": str(asset.name or "") or "image",
-        "asset_id": str(asset.id),
-    }
-
-
-def _tool_result_image_parts(db: Session, result: Any) -> list[dict[str, Any]]:
+def _tool_result_image_asset_ids(result: Any) -> list[UUID]:
     if not isinstance(result, dict):
         return []
     data = result.get("data")
     asset_ids = data.get("image_asset_ids") if isinstance(data, dict) else None
     if not isinstance(asset_ids, list):
         return []
-    parts: list[dict[str, Any]] = []
+    valid_ids: list[UUID] = []
     for asset_id in asset_ids:
-        part = _build_asset_image_part(db, asset_id)
-        if part is not None:
-            parts.append(part)
-    return parts
+        try:
+            valid_ids.append(UUID(str(asset_id or "").strip()))
+        except (ValueError, TypeError):
+            continue
+    return valid_ids
 
 
-def _tool_result_from_tool_call(db: Session, tool: RunToolCallModel) -> dict[str, Any] | None:
+def _attach_tool_result_images(
+    db: Session, tool_result_images: list[tuple[dict[str, Any], list[UUID]]]
+) -> None:
+    asset_ids = {asset_id for _, result_ids in tool_result_images for asset_id in result_ids}
+    if not asset_ids:
+        return
+
+    rows = (
+        db.query(Asset.id, Asset.mime_type, Asset.file_path, Asset.name)
+        .filter(Asset.id.in_(asset_ids))
+        .all()
+    )
+    parts_by_id: dict[UUID, dict[str, Any]] = {}
+    for asset_id, mime_type, file_path, name in rows:
+        mime_type = str(mime_type or "").strip()
+        file_path = str(file_path or "").strip()
+        if not file_path or not mime_type.startswith("image/"):
+            continue
+        parts_by_id[asset_id] = {
+            "type": "image",
+            "source": "asset",
+            "mime_type": mime_type,
+            "storage_key": file_path,
+            "filename": str(name or "") or "image",
+            "asset_id": str(asset_id),
+        }
+
+    for payload, result_ids in tool_result_images:
+        image_parts = [dict(parts_by_id[asset_id]) for asset_id in result_ids if asset_id in parts_by_id]
+        if image_parts:
+            payload["image_parts"] = image_parts
+
+
+def _tool_result_from_tool_call(tool: RunToolCallModel) -> dict[str, Any] | None:
     result = tool.result
     tool_name = str(tool.tool_name or "")
 
@@ -371,15 +380,11 @@ def _tool_result_from_tool_call(db: Session, tool: RunToolCallModel) -> dict[str
     llm_tool_call_id = str(getattr(tool, "llm_call_id", "") or "").strip()
     if not llm_tool_call_id:
         llm_tool_call_id = str(tool.id)
-    payload: dict[str, Any] = {
+    return {
         "tool_call_id": llm_tool_call_id,
         "tool_name": tool_name or "tool_result",
         "content": content,
     }
-    image_parts = _tool_result_image_parts(db, result)
-    if image_parts:
-        payload["image_parts"] = image_parts
-    return payload
 
 
 def build_from_runs(
@@ -429,6 +434,7 @@ def build_from_runs(
                 terminal_tools_by_assistant.setdefault(tool.assistant_message_id, []).append(tool)
 
     conversation: list[dict[str, Any]] = []
+    tool_result_images: list[tuple[dict[str, Any], list[UUID]]] = []
     for row in rows:
         if not isinstance(row.data, dict):
             continue
@@ -477,9 +483,12 @@ def build_from_runs(
             if row.role == "assistant":
                 payloads = []
                 for tool in terminal_tools_by_assistant.get(row.id, []):
-                    payload = _tool_result_from_tool_call(db, tool)
+                    payload = _tool_result_from_tool_call(tool)
                     if payload is not None:
                         payloads.append(payload)
+                        asset_ids = _tool_result_image_asset_ids(tool.result)
+                        if asset_ids:
+                            tool_result_images.append((payload, asset_ids))
                 if payloads:
                     conversation.append(
                         {
@@ -492,4 +501,5 @@ def build_from_runs(
                     )
             continue
 
+    _attach_tool_result_images(db, tool_result_images)
     return conversation

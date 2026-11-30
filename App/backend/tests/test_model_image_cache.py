@@ -64,6 +64,48 @@ def test_model_request_loads_images_in_parallel_and_preserves_original_order(mon
     asyncio.run(exercise())
 
 
+@pytest.mark.parametrize("provider_format", ["chat", "responses", "claude"])
+def test_inline_image_encoding_is_reused_within_each_request(monkeypatch, provider_format) -> None:
+    cache = ModelImageCache(max_bytes=64, max_downloads=1)
+    monkeypatch.setattr(multimodal, "model_image_cache", cache)
+    raw = b"\xff\x00image"
+    key = "originals/image.png"
+    cache.prefetch({key: lambda: raw})[key].result(timeout=2)
+    image = {"type": "image", "source": "asset", "storage_key": key, "mime_type": "image/png"}
+    messages = [{"role": "tool_results", "tool_results": [{"image_parts": [image, image]}]}]
+    encoded = b64encode(raw).decode("ascii")
+    url = f"data:image/png;base64,{encoded}"
+    encodings = []
+
+    def to_data_url(mime_type, data):
+        encodings.append((mime_type, data))
+        return f"data:{mime_type};base64,{b64encode(data).decode('ascii')}"
+
+    monkeypatch.setattr(multimodal.chat_attachment_service, "to_data_url", to_data_url)
+
+    def convert(messages):
+        parts = messages[0]["tool_results"][0]["image_parts"]
+        if provider_format == "chat":
+            return multimodal.build_openai_chat_content(parts)
+        if provider_format == "responses":
+            return multimodal.build_openai_responses_content(parts, role="user")
+        return multimodal.build_claude_content(parts)
+
+    expected = {
+        "chat": {"type": "image_url", "image_url": {"url": url}},
+        "responses": {"type": "input_image", "image_url": url},
+        "claude": {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": encoded}},
+    }[provider_format]
+
+    async def exercise() -> None:
+        for request_count in (1, 2):
+            result = await asyncio.wait_for(multimodal.build_multimodal_request(convert, messages), timeout=2)
+            assert result == [expected, expected]
+            assert encodings == [("image/png", raw)] * request_count
+
+    asyncio.run(exercise())
+
+
 def test_cache_shares_inflight_download_and_respects_worker_limit() -> None:
     cache = ModelImageCache(max_bytes=64, max_downloads=1)
     may_finish = Event()

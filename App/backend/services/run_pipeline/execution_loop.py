@@ -192,6 +192,7 @@ class RunPipelineExecutionLoop:
             else:
                 system_prompt, conversation, scenario_bundle, cache_boundaries = await prompt_assembly.assemble_resume(
                     db,
+                    db_factory=self._db_factory,
                     run=run,
                     thread=thread,
                     input_payload=restored_payload,
