@@ -57,8 +57,11 @@ def test_resume_assembles_on_worker_and_reuses_existing_image_prompt_cache(monke
 
     monkeypatch.setattr(prompt_assembly.memory_state, "latest_archived_seq", lambda *_args, **_kwargs: 7)
     monkeypatch.setattr(prompt_assembly.McpMessageAssembler, "build_thread_messages", build_thread_messages)
-    monkeypatch.setattr(prompt_assembly, "_load_bundle_inputs", AsyncMock())
+    load_bundle = AsyncMock()
+    monkeypatch.setattr(prompt_assembly, "_load_bundle_inputs", load_bundle)
     monkeypatch.setattr(prompt_assembly, "_build_scenario_bundle", lambda **_kwargs: bundle)
+    target = prompt_assembly.ScenarioTarget(task_type="agent", task_subtype="agentMode")
+    monkeypatch.setattr(prompt_assembly.ScenarioManager, "resolve_target", lambda *_args, **_kwargs: target)
 
     system_prompt, messages, result_bundle, boundaries = asyncio.run(prompt_assembly.assemble_resume(
         main_db, db_factory=db_factory, run=run, thread=thread, input_payload={},
@@ -67,7 +70,8 @@ def test_resume_assembles_on_worker_and_reuses_existing_image_prompt_cache(monke
     worker.__exit__.assert_called_once_with(None, None, None)
     assert system_prompt == "system"
     assert messages == [user_message, tool_result]
-    assert result_bundle is bundle
+    assert result_bundle.task_type == target.task_type
+    load_bundle.assert_not_awaited()
     assert captured["segments"][0]["messages"] == [user_message]
     original_prefix = prompt_assembly.flatten_prompt_snapshot({
         **captured,
@@ -85,6 +89,9 @@ def test_resume_assembles_on_worker_and_reuses_existing_image_prompt_cache(monke
         provider_messages_with_internal_keys=[{"role": "system"}, *annotate_conversation_render_indices(messages)],
     )
     assert cache_plan.selected_cache_handle == cached_row.external_handle
+
+    assert asyncio.run(result_bundle.load_for_archive()) is bundle
+    load_bundle.assert_awaited_once_with(main_db, run=run, thread=thread, input_text="", input_payload={}, target=target)
 
 
 @pytest.mark.parametrize("captured_snapshot", [None, {}])

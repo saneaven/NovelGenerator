@@ -12,9 +12,9 @@ from ...models.db_models import RunMessageModel, RunModel, Thread
 from ..mcp import McpMessageAssembler
 from ..memory import retrieval as memory_retrieval
 from ..memory import state as memory_state
-from ..prompt_runtime.contracts import ScenarioBundle
+from ..prompt_runtime.contracts import ResumeScenarioBundle, ScenarioBundle
 from ..prompt_runtime.project_data_builder import build_project_data
-from ..prompt_runtime.scenario_manager import ScenarioManager
+from ..prompt_runtime.scenario_manager import ScenarioManager, ScenarioTarget
 from ..prompt_runtime.scenario_runtime import (
     assemble_scenario_snapshot,
     extend_prompt_snapshot_with_resume_tail,
@@ -105,13 +105,15 @@ async def _load_bundle_inputs(
     thread: Thread,
     input_text: str,
     input_payload: dict[str, Any],
+    target: ScenarioTarget | None = None,
 ) -> _BundleInputs:
     preset_id = settings_service.get_active_preset_id(db, run.user_id)
     if preset_id is None:
         raise RuntimeError("No active preset selected")
 
     scenario_manager = ScenarioManager()
-    target = scenario_manager.resolve_target(db, thread=thread, run=run, payload=input_payload)
+    if target is None:
+        target = scenario_manager.resolve_target(db, thread=thread, run=run, payload=input_payload)
     project_data = await build_project_data(db, run.project_id, run.language)
 
     # Template assembly and fragment loading are synchronous and expensive; run them
@@ -421,7 +423,7 @@ async def assemble_resume(
     thread: Thread,
     input_payload: dict[str, Any],
     emit_fn: EmitFn | None = None,
-) -> tuple[str, list[dict[str, Any]], ScenarioBundle, list[dict[str, Any]]]:
+) -> tuple[str, list[dict[str, Any]], ScenarioBundle | ResumeScenarioBundle, list[dict[str, Any]]]:
     # A worker-owned session can finish safely even if the run is canceled.
     prompt = await asyncio.to_thread(
         _load_resume_prompt,
@@ -441,13 +443,20 @@ async def assemble_resume(
             emit_fn=emit_fn,
         )
 
-    bundle_inputs = await _load_bundle_inputs(
-        db,
-        run=run,
-        thread=thread,
-        input_text="",
-        input_payload=input_payload,
-    )
-    bundle = _build_scenario_bundle(run=run, bundle_inputs=bundle_inputs)
+    target = ScenarioManager().resolve_target(db, thread=thread, run=run, payload=input_payload)
+
+    async def load_for_archive() -> ScenarioBundle:
+        bundle_inputs = await _load_bundle_inputs(
+            db,
+            run=run,
+            thread=thread,
+            input_text="",
+            input_payload=input_payload,
+            target=target,
+        )
+        return _build_scenario_bundle(run=run, bundle_inputs=bundle_inputs)
+
+    # The captured prompt already contains the rendered project and scenario.
+    bundle = ResumeScenarioBundle(task_type=target.task_type, load_for_archive=load_for_archive)
     system_prompt, conversation, cache_boundaries = prompt
     return system_prompt, conversation, bundle, cache_boundaries

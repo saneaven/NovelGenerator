@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
-from .template_renderer import TemplateRenderer
+if TYPE_CHECKING:
+    from .template_renderer import TemplateRenderer
 
 
 @dataclass(frozen=True)
@@ -15,3 +16,9 @@ class ScenarioBundle:
     system_template: str
     project_data: dict[str, Any]
     template_renderer_factory: Callable[[], TemplateRenderer]
+
+
+@dataclass(frozen=True)
+class ResumeScenarioBundle:
+    task_type: str
+    load_for_archive: Callable[[], Awaitable[ScenarioBundle]]

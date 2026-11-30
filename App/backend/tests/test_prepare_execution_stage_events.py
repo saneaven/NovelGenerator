@@ -9,6 +9,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
@@ -214,7 +216,8 @@ def test_context_budget_tokens_returns_zero_without_local_window() -> None:
     ) == 0
 
 
-def test_prepare_execution_emits_summarizing_stage_per_archive_iteration(monkeypatch) -> None:
+@pytest.mark.parametrize(("resumed", "archive_count"), [(False, 2), (True, 2), (True, 0)])
+def test_prepare_execution_emits_summarizing_stage_per_archive_iteration(monkeypatch, resumed, archive_count) -> None:
     run = _RunModel(
         id=uuid4(),
         thread_id=uuid4(),
@@ -250,8 +253,14 @@ def test_prepare_execution_emits_summarizing_stage_per_archive_iteration(monkeyp
     emitted: list[tuple[str, dict[str, object]]] = []
     reassemble_calls: list[dict[str, object]] = []
     archive_calls: list[object] = []
-    boundaries = iter(["boundary-1", "boundary-2"])
-    token_counts = iter([950, 925, 100])
+    bundle_loads: list[str] = []
+    expected_boundaries = ["boundary-1", "boundary-2"][:archive_count]
+    boundaries = iter(expected_boundaries)
+    token_counts = iter([950, 925][:archive_count] + [100])
+
+    async def _load_for_archive():
+        bundle_loads.append("archive")
+        return scenario_bundle
 
     async def _emit_fn(*, event_name: str, data: dict[str, object], **_kwargs) -> None:
         emitted.append((event_name, data))
@@ -260,6 +269,7 @@ def test_prepare_execution_emits_summarizing_stage_per_archive_iteration(monkeyp
         return None
 
     async def _archive_run(*_args, **kwargs) -> None:
+        assert kwargs["scenario_bundle"] is scenario_bundle
         archive_calls.append(kwargs["boundary"])
 
     async def _reassemble_create(*_args, **kwargs):
@@ -310,7 +320,10 @@ def test_prepare_execution_emits_summarizing_stage_per_archive_iteration(monkeyp
         system_prompt="system",
         conversation=[],
         cache_boundaries=[],
-        scenario_bundle=scenario_bundle,
+        scenario_bundle=(
+            prepare_module.ResumeScenarioBundle(task_type="agent", load_for_archive=_load_for_archive)
+            if resumed else scenario_bundle
+        ),
         input_payload={},
         checkpoint=SimpleNamespace(),
         emit_fn=_emit_fn,
@@ -318,14 +331,12 @@ def test_prepare_execution_emits_summarizing_stage_per_archive_iteration(monkeyp
 
     prepared = asyncio.run(prepare_module.prepare_execution(request))
 
-    assert [name for name, _data in emitted] == ["run:stage", "run:stage"]
-    assert [data["stage"] for _name, data in emitted] == [
-        "summarizing_context",
-        "summarizing_context",
-    ]
+    assert [name for name, _data in emitted] == ["run:stage"] * archive_count
+    assert [data["stage"] for _name, data in emitted] == ["summarizing_context"] * archive_count
     assert all(data["run_id"] == str(run.id) for _name, data in emitted)
-    assert archive_calls == ["boundary-1", "boundary-2"]
-    assert len(reassemble_calls) == 2
+    assert archive_calls == expected_boundaries
+    assert bundle_loads == (["archive"] if resumed and archive_count else [])
+    assert len(reassemble_calls) == archive_count
     assert all("emit_fn" not in call for call in reassemble_calls)
     assert prepared.provider is provider
     assert prepared.provider_messages == [{"role": "user", "content_parts": [{"type": "content", "text": "hello"}]}]

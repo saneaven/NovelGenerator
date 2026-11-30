@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Awaitable, Callable
 
 from sqlalchemy.orm import Session
 
@@ -15,6 +15,9 @@ from ...prompt_runtime.contracts import ScenarioBundle
 from ...settings_service import TaskConfig
 from ...tool_engine.contracts import ToolOffer
 from ..runtime import NullSetupSlot, SetupSlot
+
+if TYPE_CHECKING:
+    from ...prompt_runtime.contracts import ResumeScenarioBundle
 
 EmitFn = Callable[..., Awaitable[None]]
 PersistToolCallsFn = Callable[..., Awaitable[list[RunToolCallModel]]]
@@ -44,7 +47,7 @@ class LLMExecutionRequest:
     system_prompt: str
     conversation: list[dict[str, Any]]
     cache_boundaries: list[dict[str, Any]]
-    scenario_bundle: ScenarioBundle
+    scenario_bundle: ScenarioBundle | ResumeScenarioBundle
     input_payload: dict[str, Any]
     checkpoint: ExecutionCheckpoint
     emit_fn: EmitFn | None = None

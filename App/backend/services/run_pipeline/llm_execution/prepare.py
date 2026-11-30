@@ -11,6 +11,7 @@ from ....providers.shared.transport.stream_retry import normalize_retry_config
 from ...llm_runtime_service import get_llm_runtime
 from ...mcp import mcp_sync_service
 from ...memory import archive_orchestrator
+from ...prompt_runtime.contracts import ResumeScenarioBundle
 from ...prompt_runtime.output_mode import resolve_output_mode
 from ...prompt_cache_service import (
     annotate_conversation_render_indices,
@@ -265,6 +266,9 @@ async def prepare_execution(request: LLMExecutionRequest) -> PreparedLLMExecutio
                 raise ContextOverflowError(
                     f"Context overflow: no archivable boundary found (tokens={total_tokens}, limit={budget_tokens})"
                 )
+
+            if isinstance(current_bundle, ResumeScenarioBundle):
+                current_bundle = await current_bundle.load_for_archive()
 
             # Archiving runs an LLM summarization — network wait, not CPU. Give the
             # setup slot back for its duration so it can't stall every other run.
